@@ -44,6 +44,7 @@ type SetupState = 'checking' | 'preparing' | 'ready' | 'failed';
 
 const FAST_CONSENT_KEY = 'framenote_fast_consent_session';
 const FAST_API_URL = (import.meta.env.VITE_FAST_API_URL as string | undefined)?.replace(/\/+$/, '') ?? '';
+const FAST_MODE_ENABLED = Boolean(FAST_API_URL);
 
 function readFastConsent(): boolean {
   try {
@@ -815,7 +816,7 @@ export default function App() {
           </div>
         )}
 
-        {appMode === 'fast' && !FAST_API_URL && (
+        {FAST_MODE_ENABLED && appMode === 'fast' && !FAST_API_URL && (
           <div
             role="note"
             className="flex items-start gap-2.5 rounded-xl border border-[#1E40AF]/70 bg-[#1E3A8A]/25 px-4 py-3 text-[13px] text-[#BFDBFE]"
@@ -869,7 +870,9 @@ export default function App() {
 
         {!file ? (
           <div className="mx-auto flex w-full max-w-2xl flex-col gap-5 py-6">
-            <ModeToggle mode={appMode} disabled={isBusy} onSelect={handleSelectMode} />
+            {FAST_MODE_ENABLED && (
+              <ModeToggle mode={appMode} disabled={isBusy} onSelect={handleSelectMode} />
+            )}
 
             <div
               onDragOver={(e) => {
@@ -934,7 +937,9 @@ export default function App() {
 
             {appMode === 'private' && (
               <p className="text-center text-[12px] text-[#94A3B8]">
-                Key terms available in Fast mode or the desktop app.
+                {FAST_MODE_ENABLED
+                  ? 'Key terms available in Fast mode or the desktop app.'
+                  : 'Key terms available in the desktop app.'}
               </p>
             )}
           </div>
@@ -983,7 +988,9 @@ export default function App() {
                 )}
               </div>
 
-              <ModeToggle mode={appMode} disabled={isBusy} onSelect={handleSelectMode} />
+              {FAST_MODE_ENABLED && (
+                <ModeToggle mode={appMode} disabled={isBusy} onSelect={handleSelectMode} />
+              )}
 
               <div className="rounded-xl border border-[#1F2937] bg-[#111827] p-4">
                 {appMode === 'fast' && (
@@ -1035,7 +1042,9 @@ export default function App() {
 
                 {appMode === 'private' && (
                   <p className="mt-2.5 text-[11.5px] text-[#94A3B8]">
-                    Key terms available in Fast mode or the desktop app.
+                    {FAST_MODE_ENABLED
+                      ? 'Key terms available in Fast mode or the desktop app.'
+                      : 'Key terms available in the desktop app.'}
                   </p>
                 )}
 
