@@ -7,7 +7,7 @@ const SAMPLE = [
   { id: 2, startSec: 65.125, endSec: 68.9, text: 'Let us walk through the timeline.' },
 ];
 
-test('buildTxt includes FrameNote Web privacy header and timestamps', () => {
+test('buildTxt includes FrameNote Web privacy header without technical jargon', () => {
   const out = buildTxt(SAMPLE, {
     filename: 'meeting.mp4',
     durationSec: 70,
@@ -18,6 +18,7 @@ test('buildTxt includes FrameNote Web privacy header and timestamps', () => {
   });
   assert.match(out, /FrameNote Web — Private/);
   assert.match(out, /Nothing uploaded/i);
+  assert.doesNotMatch(out, /ONNX|WebGPU|q4f16/i);
   assert.match(out, /\[00:00\] Hello everyone, thanks for joining\./);
   assert.match(out, /\[01:05\] Let us walk through the timeline\./);
 });

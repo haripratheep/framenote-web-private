@@ -16,14 +16,11 @@ export function buildTxt(segments: TranscriptSegment[], meta: ExportMetadata): s
     `File: ${meta.filename}`,
     `Language: ${meta.language || 'auto-detect'}`,
   ];
-  if (meta.mode) lines.push(`Mode: ${meta.mode}`);
-  if (meta.device && meta.dtype) {
-    lines.push(`Engine: Local browser (${meta.device.toUpperCase()}, ${meta.dtype} ONNX)`);
-  }
+  if (meta.mode) lines.push(`Style: ${meta.mode}`);
   if (meta.durationSec && meta.durationSec > 0) {
     lines.push(`Duration: ${formatTimestamp(meta.durationSec)}`);
   }
-  lines.push('Privacy: Processed 100% locally in the browser. Nothing uploaded.');
+  lines.push('Privacy: Processed 100% on your device. Nothing uploaded.');
   lines.push('');
 
   for (const seg of segments) {
@@ -63,6 +60,5 @@ export function downloadTextFile(content: string, filename: string, mimeType: st
   document.body.appendChild(link);
   link.click();
   link.remove();
-  // Revoke after a short tick so the browser starts the download cleanly.
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

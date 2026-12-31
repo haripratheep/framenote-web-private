@@ -17,13 +17,8 @@ export interface DemuxResult {
   method: 'mediabunny-webcodecs' | 'audio-context-fallback';
 }
 
-const MAX_FALLBACK_AUDIO_BYTES = 150 * 1024 * 1024; // Never read large video/audio files whole into RAM.
+const MAX_FALLBACK_AUDIO_BYTES = 150 * 1024 * 1024;
 
-/**
- * Dynamically growing Float32 buffer for streaming 16 kHz mono output.
- * An hour of 16 kHz mono float32 audio is ~230 MB; typical calls are much smaller.
- * Video frames are never decoded or buffered in memory.
- */
 class GrowableFloat32 {
   private buffer: Float32Array;
   private length = 0;
@@ -109,12 +104,12 @@ async function decodeSmallAudioFallback(
 ): Promise<DemuxResult> {
   if (isVideoFile(file)) {
     throw new Error(
-      'Streaming audio decoding for this video failed in your browser. Try Chrome or Edge (WebCodecs), or export the audio track as M4A/MP3/WAV.',
+      'Could not read the audio from this video in your browser. Try Chrome or Edge, or save the audio as MP3 or M4A.',
     );
   }
   if (file.size > MAX_FALLBACK_AUDIO_BYTES) {
     throw new Error(
-      'This audio file is too large for the browser AudioContext fallback. Please use Chrome or Edge with WebCodecs support.',
+      'This audio file is too large for this browser. Try opening it in Chrome or Edge.',
     );
   }
   onProgress?.({ fraction: 0.15, currentSec: 0, totalSec: 0, method: 'audio-context-fallback' });
@@ -147,11 +142,6 @@ async function decodeSmallAudioFallback(
   }
 }
 
-/**
- * Extracts ONLY the audio track from a local File using Mediabunny's streaming
- * BlobSource + WebCodecs AudioSampleSink. Multi-GB MP4/MOV files are read in
- * small byte slices via File.slice() — video frames are never loaded into RAM.
- */
 export async function extractAudio16kMono(
   file: File,
   options: {
@@ -177,14 +167,13 @@ export async function extractAudio16kMono(
 
     const canDecode = await audioTrack.canDecode();
     if (!canDecode) {
-      throw new Error('Browser WebCodecs cannot decode this audio codec.');
+      throw new Error('This browser cannot play the audio format inside this file.');
     }
 
     const totalSec = (await audioTrack.computeDuration().catch(() => 0)) || 0;
     const origRate = audioTrack.sampleRate;
     const origChannels = audioTrack.numberOfChannels;
 
-    // Pre-allocate conservatively based on duration (capped at 45 min initial buffer).
     const initialSamples =
       totalSec > 0
         ? Math.min(TARGET_SAMPLE_RATE * 60 * 45, Math.ceil(totalSec * TARGET_SAMPLE_RATE) + TARGET_SAMPLE_RATE * 2)
@@ -205,7 +194,6 @@ export async function extractAudio16kMono(
         const rate = sample.sampleRate;
         const channels: Float32Array[] = [];
 
-        // Extract planar float32 per channel (copyTo handles all WebCodecs sample formats).
         for (let c = 0; c < numCh; c++) {
           const chBuf = new Float32Array(frames);
           sample.copyTo(chBuf, { planeIndex: c, format: 'f32-planar' });
@@ -251,13 +239,11 @@ export async function extractAudio16kMono(
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
-    // Only fall back to AudioContext for small audio-only files (never multi-GB video).
     if (!isVideoFile(file) && file.size <= MAX_FALLBACK_AUDIO_BYTES) {
       return decodeSmallAudioFallback(file, onProgress);
     }
-    const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `Could not stream-extract audio from "${file.name}": ${detail}. Try a Chromium browser (Chrome/Edge) for best MP4/MOV WebCodecs support.`,
+      `Could not read the audio from "${file.name}". Try Chrome or Edge, or export the audio as MP3 or M4A.`,
     );
   } finally {
     input?.dispose();

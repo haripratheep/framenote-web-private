@@ -1,6 +1,6 @@
-import type { EngineCapabilities } from '../types.ts';
+import type { EngineCapabilities, ModelDtype } from '../types.ts';
 
-/** Verified Hugging Face ONNX download sizes including tokenizers (decimal MB). */
+/** Verified internal download sizes (not displayed in UI). */
 export const MODEL_DOWNLOAD_MB = {
   q4f16: 376,
   q4: 547,
@@ -20,7 +20,7 @@ interface NavigatorGpuLike {
 }
 
 /**
- * Feature-detects WebGPU, shader-f16, and WebCodecs without user-agent sniffing.
+ * Feature-detects hardware acceleration without user-agent sniffing.
  */
 export async function detectCapabilities(): Promise<EngineCapabilities> {
   const webCodecsAvailable = typeof globalThis.AudioDecoder === 'function';
@@ -60,4 +60,23 @@ export async function detectCapabilities(): Promise<EngineCapabilities> {
     recommendedDtype,
     estimatedDownloadMb: MODEL_DOWNLOAD_MB[recommendedDtype],
   };
+}
+
+/**
+ * Returns true only when both encoder and decoder weights for the chosen
+ * precision are already stored in the browser Cache API.
+ */
+export async function isModelCached(dtype: ModelDtype): Promise<boolean> {
+  if (typeof caches === 'undefined') return false;
+  try {
+    const cache = await caches.open('transformers-cache');
+    const keys = await cache.keys();
+    const encData = dtype === 'q4f16' ? 'encoder_model_q4f16.onnx_data' : 'encoder_model_q4.onnx_data';
+    const decData = dtype === 'q4f16' ? 'decoder_model_merged_q4f16.onnx_data' : 'decoder_model_merged_q4.onnx_data';
+    const hasEnc = keys.some((req) => req.url.includes(encData));
+    const hasDec = keys.some((req) => req.url.includes(decData));
+    return hasEnc && hasDec;
+  } catch {
+    return false;
+  }
 }

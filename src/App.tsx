@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -17,15 +17,13 @@ import { Header } from './components/Header.tsx';
 import { TranscriptPanel } from './components/TranscriptPanel.tsx';
 import type {
   AppPhase,
-  ComputeBackend,
   EngineCapabilities,
-  ModelDtype,
   RunStats,
   TranscriptMode,
   TranscriptSegment,
   WorkerOutboundMessage,
 } from './types.ts';
-import { detectCapabilities, MODEL_DOWNLOAD_MB } from './utils/capabilities.ts';
+import { detectCapabilities, isModelCached } from './utils/capabilities.ts';
 import { buildSrt, buildTxt, downloadTextFile, getExportFilename } from './utils/export.ts';
 import {
   formatBytes,
@@ -35,7 +33,7 @@ import {
   SUPPORTED_ACCEPT_ATTR,
 } from './utils/format.ts';
 
-type BackendPreference = 'auto' | 'webgpu' | 'wasm';
+type SetupState = 'checking' | 'preparing' | 'ready' | 'failed';
 
 const EMPTY_STATS: RunStats = {
   elapsedSec: 0,
@@ -53,21 +51,22 @@ const EMPTY_STATS: RunStats = {
 
 export default function App() {
   const [capabilities, setCapabilities] = useState<EngineCapabilities | null>(null);
+  const [setupState, setSetupState] = useState<SetupState>('checking');
+  const [setupProgress, setSetupProgress] = useState<number | undefined>(undefined);
+  const [setupError, setSetupError] = useState<string | null>(null);
+
   const [file, setFile] = useState<File | null>(null);
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const [language, setLanguage] = useState<'en' | 'auto'>('en');
   const [transcriptMode, setTranscriptMode] = useState<TranscriptMode>('verbatim');
-  const [backendPref, setBackendPref] = useState<BackendPreference>('auto');
 
   const [phase, setPhase] = useState<AppPhase>('idle');
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
-
   const [progressValue, setProgressValue] = useState<number | undefined>(0);
-  const [downloadLabel, setDownloadLabel] = useState<string | null>(null);
 
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const [stats, setStats] = useState<RunStats>(EMPTY_STATS);
@@ -79,16 +78,106 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const activeRunIdRef = useRef(0);
   const runStartRef = useRef(0);
+  const engineReadyRef = useRef(false);
+
+  const ensureWorker = useCallback(() => {
+    if (!workerRef.current) {
+      workerRef.current = new Worker(
+        new URL('./workers/transcribeWorker.ts', import.meta.url),
+        { type: 'module' },
+      );
+    }
+    return workerRef.current;
+  }, []);
+
+  const initEngine = useCallback(
+    (caps: EngineCapabilities, onProgress?: (pct: number | undefined) => void) => {
+      const worker = ensureWorker();
+      return new Promise<void>((resolve, reject) => {
+        const onMessage = (ev: MessageEvent<WorkerOutboundMessage>) => {
+          const msg = ev.data;
+          if (msg.type === 'model-progress') {
+            const pct = Math.min(100, Math.round(msg.overallPercent));
+            onProgress?.(pct > 0 ? pct : undefined);
+          } else if (msg.type === 'device-fallback') {
+            setNoticeMessage('Switched to a slower compatibility mode so transcription can finish.');
+          } else if (msg.type === 'model-ready') {
+            engineReadyRef.current = true;
+            setStats((prev) => ({
+              ...prev,
+              deviceUsed: msg.device,
+              dtypeUsed: msg.dtype,
+              fallbackUsed: msg.fallbackUsed,
+            }));
+            cleanup();
+            resolve();
+          } else if (msg.type === 'error' && msg.requestId === undefined) {
+            cleanup();
+            reject(new Error('Could not finish setting up FrameNote. Check your connection and try again.'));
+          }
+        };
+        const onError = () => {
+          cleanup();
+          reject(new Error('Could not start FrameNote in this browser. Try refreshing the page.'));
+        };
+        const cleanup = () => {
+          worker.removeEventListener('message', onMessage);
+          worker.removeEventListener('error', onError);
+        };
+        worker.addEventListener('message', onMessage);
+        worker.addEventListener('error', onError);
+        worker.postMessage({
+          type: 'init',
+          device: caps.recommendedDevice,
+          dtype: caps.recommendedDtype,
+        });
+      });
+    },
+    [ensureWorker],
+  );
+
+  // First visit: run one-time setup with friendly progress bar.
+  // Once cached locally, skip that screen completely!
+  const runFirstVisitSetup = useCallback(
+    async (caps: EngineCapabilities) => {
+      setSetupError(null);
+      setSetupState('preparing');
+      setSetupProgress(undefined);
+      try {
+        await initEngine(caps, (pct) => setSetupProgress(pct));
+        setSetupProgress(100);
+        setSetupState('ready');
+      } catch (err) {
+        setSetupError(
+          err instanceof Error
+            ? err.message
+            : 'Could not finish setup. Check your internet connection and try again.',
+        );
+        setSetupState('failed');
+      }
+    },
+    [initEngine],
+  );
 
   useEffect(() => {
     let alive = true;
-    detectCapabilities().then((caps) => {
-      if (alive) setCapabilities(caps);
-    });
+    (async () => {
+      const caps = await detectCapabilities();
+      if (!alive) return;
+      setCapabilities(caps);
+      const cached = await isModelCached(caps.recommendedDtype);
+      if (!alive) return;
+      if (cached) {
+        // Already cached — skip the setup screen entirely!
+        setSetupState('ready');
+      } else {
+        await runFirstVisitSetup(caps);
+      }
+    })();
     return () => {
       alive = false;
     };
-  }, []);
+  }, [runFirstVisitSetup]);
 
   useEffect(() => {
     if (!file) {
@@ -110,20 +199,6 @@ export default function App() {
     };
   }, []);
 
-  const plannedDevice = useMemo<ComputeBackend>(() => {
-    if (backendPref === 'wasm') return 'wasm';
-    if (backendPref === 'webgpu') {
-      return capabilities?.webgpuAvailable ? 'webgpu' : 'wasm';
-    }
-    return capabilities?.recommendedDevice ?? 'wasm';
-  }, [backendPref, capabilities]);
-
-  const plannedDtype = useMemo<ModelDtype>(() => {
-    if (plannedDevice === 'webgpu' && capabilities?.shaderF16) return 'q4f16';
-    return 'q4';
-  }, [plannedDevice, capabilities]);
-
-  const plannedDownloadMb = MODEL_DOWNLOAD_MB[plannedDtype];
   const isBusy =
     phase === 'demuxing' ||
     phase === 'chunking' ||
@@ -147,9 +222,8 @@ export default function App() {
       setPhase('idle');
       setErrorMessage(null);
       setNoticeMessage(null);
-      setStatusMessage('Ready to transcribe locally.');
+      setStatusMessage('Ready to transcribe.');
       setProgressValue(0);
-      setDownloadLabel(null);
       setCurrentTimeSec(0);
     },
     [isBusy],
@@ -163,10 +237,10 @@ export default function App() {
       workerRef.current.postMessage({ type: 'cancel' });
       workerRef.current.terminate();
       workerRef.current = null;
+      engineReadyRef.current = false;
     }
     setPhase('cancelled');
     setProgressValue(0);
-    setDownloadLabel(null);
     setStatusMessage('Cancelled. Partial transcript kept below.');
   }, []);
 
@@ -180,12 +254,11 @@ export default function App() {
     setNoticeMessage(null);
     setStatusMessage('');
     setProgressValue(0);
-    setDownloadLabel(null);
     setCurrentTimeSec(0);
   }, [isBusy, handleCancel]);
 
   const startTranscription = useCallback(async () => {
-    if (!file || isBusy) return;
+    if (!file || isBusy || !capabilities) return;
 
     const runId = activeRunIdRef.current + 1;
     activeRunIdRef.current = runId;
@@ -198,13 +271,12 @@ export default function App() {
     setStats(EMPTY_STATS);
     setErrorMessage(null);
     setNoticeMessage(null);
-    setDownloadLabel(null);
     setPhase('demuxing');
     setProgressValue(0);
     setStatusMessage(
       isVideoFile(file)
-        ? 'Extracting audio track locally (video stays on disk)...'
-        : 'Decoding audio locally...',
+        ? 'Reading audio from your video...'
+        : 'Preparing your audio...',
     );
 
     const isStale = () => activeRunIdRef.current !== runId;
@@ -217,7 +289,7 @@ export default function App() {
           setProgressValue(Math.round(p.fraction * 100));
           if (p.totalSec > 0) {
             setStatusMessage(
-              `Extracting audio: ${formatDuration(p.currentSec)} / ${formatDuration(p.totalSec)}`,
+              `Preparing audio: ${formatDuration(p.currentSec)} / ${formatDuration(p.totalSec)}`,
             );
           }
         },
@@ -226,7 +298,7 @@ export default function App() {
 
       setPhase('chunking');
       setProgressValue(undefined);
-      setStatusMessage('Splitting audio at silences (<= 30s chunks)...');
+      setStatusMessage('Finding natural pauses...');
 
       await new Promise((r) => setTimeout(r, 0));
       if (isStale()) return;
@@ -246,7 +318,7 @@ export default function App() {
           skippedSilentChunks: plan.stats.skippedSilentCount,
           elapsedSec: (performance.now() - runStartRef.current) / 1000,
         });
-        setStatusMessage('No audible speech detected in this file.');
+        setStatusMessage('No audible speech found in this file.');
         return;
       }
 
@@ -257,74 +329,18 @@ export default function App() {
         skippedSilentChunks: plan.stats.skippedSilentCount,
       }));
 
-      setPhase('loading-model');
-      setProgressValue(undefined);
-      setStatusMessage(
-        `Preparing local model (${plannedDevice.toUpperCase()}, ~${plannedDownloadMb} MB first visit, cached after)...`,
-      );
-
-      if (!workerRef.current) {
-        workerRef.current = new Worker(
-          new URL('./workers/transcribeWorker.ts', import.meta.url),
-          { type: 'module' },
-        );
+      // If cached on disk from a previous visit (or after cancel), load quietly from local cache.
+      if (!engineReadyRef.current) {
+        setPhase('loading-model');
+        setProgressValue(undefined);
+        setStatusMessage('Getting ready...');
+        await initEngine(capabilities, (pct) => {
+          if (!isStale() && typeof pct === 'number') setProgressValue(pct);
+        });
+        if (isStale()) return;
       }
-      const worker = workerRef.current;
 
-      await new Promise<void>((resolve, reject) => {
-        const onMessage = (ev: MessageEvent<WorkerOutboundMessage>) => {
-          if (isStale()) {
-            cleanup();
-            return;
-          }
-          const msg = ev.data;
-          if (msg.type === 'model-progress') {
-            setProgressValue(Math.round(msg.overallPercent));
-            if (msg.totalBytes > 0) {
-              setDownloadLabel(
-                `${formatBytes(msg.totalLoadedBytes)} / ${formatBytes(msg.totalBytes)} · ${msg.file}`,
-              );
-            } else {
-              setDownloadLabel(msg.file);
-            }
-            setStatusMessage(
-              msg.overallPercent >= 100
-                ? 'Loading model into memory...'
-                : `Downloading model (${Math.round(msg.overallPercent)}%) — cached in browser after first visit`,
-            );
-          } else if (msg.type === 'device-fallback') {
-            setNoticeMessage(
-              `WebGPU was unavailable or failed (${msg.reason}). Switched automatically to CPU / WASM (${msg.dtype}).`,
-            );
-          } else if (msg.type === 'model-ready') {
-            setStats((prev) => ({
-              ...prev,
-              deviceUsed: msg.device,
-              dtypeUsed: msg.dtype,
-              fallbackUsed: msg.fallbackUsed,
-            }));
-            setDownloadLabel(null);
-            cleanup();
-            resolve();
-          } else if (msg.type === 'error' && msg.requestId === undefined) {
-            cleanup();
-            reject(new Error(msg.message));
-          }
-        };
-        const onError = (err: ErrorEvent) => {
-          cleanup();
-          reject(new Error(err.message || 'Worker failed to start.'));
-        };
-        const cleanup = () => {
-          worker.removeEventListener('message', onMessage);
-          worker.removeEventListener('error', onError);
-        };
-        worker.addEventListener('message', onMessage);
-        worker.addEventListener('error', onError);
-        worker.postMessage({ type: 'init', device: plannedDevice, dtype: plannedDtype });
-      });
-
-      if (isStale()) return;
+      const worker = ensureWorker();
 
       setPhase('transcribing');
       setProgressValue(0);
@@ -337,7 +353,7 @@ export default function App() {
         if (isStale()) return;
         const chunk = plan.chunks[i];
         setStatusMessage(
-          `Transcribing chunk ${i + 1} of ${plan.chunks.length} (${formatDuration(chunk.startSec)} – ${formatDuration(chunk.endSec)})`,
+          `Transcribing part ${i + 1} of ${plan.chunks.length}`,
         );
 
         const requestId = i + 1;
@@ -353,9 +369,7 @@ export default function App() {
             }
             const msg = ev.data;
             if (msg.type === 'device-fallback') {
-              setNoticeMessage(
-                `WebGPU hit an error mid-run (${msg.reason}). Continuing on CPU / WASM (${msg.dtype}).`,
-              );
+              setNoticeMessage('Switched to a slower compatibility mode so transcription can finish.');
               setStats((prev) => ({
                 ...prev,
                 deviceUsed: msg.to,
@@ -367,12 +381,12 @@ export default function App() {
               resolve(msg);
             } else if (msg.type === 'error' && (msg.requestId === requestId || msg.requestId === undefined)) {
               cleanup();
-              reject(new Error(msg.message));
+              reject(new Error('Something went wrong while transcribing this part.'));
             }
           };
-          const onError = (err: ErrorEvent) => {
+          const onError = () => {
             cleanup();
-            reject(new Error(err.message || 'Transcription worker crashed.'));
+            reject(new Error('Transcription stopped unexpectedly. Try again with a shorter clip.'));
           };
           const cleanup = () => {
             worker.removeEventListener('message', onMessage);
@@ -429,18 +443,17 @@ export default function App() {
       setProgressValue(100);
       setStats((prev) => ({ ...prev, elapsedSec: totalElapsedSec }));
       setStatusMessage(
-        `Done in ${formatDuration(totalElapsedSec)} · ${totalWords} words transcribed locally.`,
+        `Done in ${formatDuration(totalElapsedSec)} · ${totalWords} words transcribed.`,
       );
     } catch (err) {
       if (isStale()) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
       setPhase('error');
       setProgressValue(0);
-      setDownloadLabel(null);
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      setErrorMessage(err instanceof Error ? err.message : 'Transcription failed. Please try again.');
       setStatusMessage('Transcription stopped.');
     }
-  }, [file, isBusy, language, transcriptMode, plannedDevice, plannedDtype, plannedDownloadMb]);
+  }, [file, isBusy, capabilities, language, transcriptMode, initEngine, ensureWorker]);
 
   const handleSeek = useCallback((timeSec: number) => {
     const el = mediaRef.current;
@@ -456,11 +469,9 @@ export default function App() {
       durationSec: stats.audioDurationSec,
       language: language === 'auto' ? null : language,
       mode: transcriptMode,
-      device: stats.deviceUsed,
-      dtype: stats.dtypeUsed,
     });
     downloadTextFile(content, getExportFilename(file.name, 'txt'), 'text/plain');
-  }, [file, segments, stats, language, transcriptMode]);
+  }, [file, segments, stats.audioDurationSec, language, transcriptMode]);
 
   const handleExportSrt = useCallback(() => {
     if (!file || segments.length === 0) return;
@@ -477,21 +488,81 @@ export default function App() {
   );
 
   const fileIsVideo = file ? isVideoFile(file) : false;
+  const isSlowBrowser = capabilities !== null && !capabilities.webgpuAvailable;
+
+  // First-visit one-time setup screen (skipped entirely once saved locally).
+  if (setupState === 'checking') {
+    return (
+      <div className="flex min-h-screen flex-col bg-[#0B0F17] text-[#F3F4F6]">
+        <Header />
+        <main className="mx-auto flex w-full max-w-md flex-1 items-center justify-center px-4" />
+      </div>
+    );
+  }
+
+  if (setupState === 'preparing' || setupState === 'failed') {
+    return (
+      <div className="flex min-h-screen flex-col bg-[#0B0F17] text-[#F3F4F6]">
+        <Header />
+        <main className="mx-auto flex w-full max-w-md flex-1 flex-col items-center justify-center px-4 py-12 text-center">
+          <div className="w-full rounded-2xl border border-[#1F2937] bg-[#111827] p-7">
+            <div className="mx-auto mb-4 flex h-11 w-11 items-center justify-center rounded-xl bg-[#1E3A8A]/40 text-[#60A5FA]">
+              <ShieldCheck className="h-5.5 w-5.5" aria-hidden="true" />
+            </div>
+
+            <h2 className="text-[17px] font-semibold text-[#F3F4F6]">
+              Getting FrameNote ready
+            </h2>
+            <p className="mt-1.5 text-[13.5px] text-[#94A3B8]">
+              One-time, then it works offline.
+            </p>
+
+            {setupState === 'preparing' ? (
+              <div className="mt-6 space-y-2">
+                <progress
+                  aria-label="Getting FrameNote ready"
+                  max={100}
+                  value={setupProgress}
+                  className="fn-progress"
+                />
+                <p className="font-mono text-[12px] text-[#CBD5E1] tabular-nums" role="status" aria-live="polite">
+                  {typeof setupProgress === 'number' ? `${setupProgress}%` : 'Starting...'}
+                </p>
+              </div>
+            ) : (
+              <div className="mt-5 space-y-4">
+                <p className="rounded-lg border border-[#991B1B]/80 bg-[#7F1D1D]/25 px-3 py-2 text-[12.5px] text-[#FECACA]" role="alert">
+                  {setupError}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => capabilities && runFirstVisitSetup(capabilities)}
+                  className="inline-flex w-full items-center justify-center rounded-lg bg-[#2563EB] px-4 py-2 text-[13px] font-medium text-white transition hover:bg-[#1D4ED8]"
+                >
+                  Try again
+                </button>
+              </div>
+            )}
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="flex min-h-screen flex-col bg-[#0B0F17] text-[#F3F4F6]">
-      <Header capabilities={capabilities} activeDevice={stats.deviceUsed} />
+      <Header />
 
       <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 px-4 py-6 sm:px-6">
-        {plannedDevice === 'wasm' && capabilities !== null && (
+        {isSlowBrowser && (
           <div
             role="note"
             className="flex items-start gap-2.5 rounded-xl border border-[#92400E]/70 bg-[#78350F]/25 px-4 py-3 text-[13px] text-[#FDE68A]"
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#FBBF24]" aria-hidden="true" />
             <div>
-              <strong className="font-semibold text-[#FEF3C7]">WebGPU unavailable — running on CPU.</strong>{' '}
-              Transcription will be slower in a browser tab (first load ~{MODEL_DOWNLOAD_MB.q4} MB, cached after). For faster local transcription, use Chrome or Edge with WebGPU enabled.
+              <strong className="font-semibold text-[#FEF3C7]">This browser may be slower.</strong>{' '}
+              For faster transcription, try Chrome or Edge.
             </div>
           </div>
         )}
@@ -580,23 +651,21 @@ export default function App() {
                 <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
                 <div>
                   <p className="font-semibold text-[#F3F4F6]">Zero uploads</p>
-                  <p className="mt-0.5 text-[#94A3B8]">No server, analytics, or account. Files play directly from disk.</p>
+                  <p className="mt-0.5 text-[#94A3B8]">No server, tracking, or account. Files play straight from your device.</p>
                 </div>
               </div>
               <div className="flex items-start gap-2">
                 <FileVideo className="mt-0.5 h-4 w-4 shrink-0 text-[#60A5FA]" aria-hidden="true" />
                 <div>
-                  <p className="font-semibold text-[#F3F4F6]">Streaming audio strip</p>
-                  <p className="mt-0.5 text-[#94A3B8]">Reads only the audio track — safe for large videos.</p>
+                  <p className="font-semibold text-[#F3F4F6]">Handles big videos</p>
+                  <p className="mt-0.5 text-[#94A3B8]">Reads only the sound track — smooth even on long recordings.</p>
                 </div>
               </div>
               <div className="flex items-start gap-2">
                 <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#60A5FA]" aria-hidden="true" />
                 <div>
-                  <p className="font-semibold text-[#F3F4F6]">Cached after first load</p>
-                  <p className="mt-0.5 text-[#94A3B8]">
-                    ~{MODEL_DOWNLOAD_MB.q4f16} MB on WebGPU or ~{MODEL_DOWNLOAD_MB.q4} MB on CPU, cached locally.
-                  </p>
+                  <p className="font-semibold text-[#F3F4F6]">Works offline</p>
+                  <p className="mt-0.5 text-[#94A3B8]">Saved right in your browser after the one-time setup.</p>
                 </div>
               </div>
             </div>
@@ -651,7 +720,7 @@ export default function App() {
               </div>
 
               <div className="rounded-xl border border-[#1F2937] bg-[#111827] p-4">
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-2 gap-3">
                   <label className="flex flex-col gap-1 text-[11.5px] font-medium text-[#94A3B8]">
                     Language
                     <select
@@ -677,24 +746,10 @@ export default function App() {
                       <option value="clean">Clean</option>
                     </select>
                   </label>
-
-                  <label className="flex flex-col gap-1 text-[11.5px] font-medium text-[#94A3B8]">
-                    Engine
-                    <select
-                      value={backendPref}
-                      disabled={isBusy}
-                      onChange={(e) => setBackendPref(e.target.value as BackendPreference)}
-                      className="rounded-lg border border-[#334155] bg-[#0B0F17] px-2.5 py-1.5 text-[13px] text-[#F3F4F6] disabled:opacity-50"
-                    >
-                      <option value="auto">Auto ({capabilities?.recommendedDevice === 'webgpu' ? 'WebGPU' : 'CPU'})</option>
-                      {capabilities?.webgpuAvailable && <option value="webgpu">WebGPU</option>}
-                      <option value="wasm">CPU / WASM</option>
-                    </select>
-                  </label>
                 </div>
 
                 <p className="mt-2.5 text-[11.5px] text-[#94A3B8]">
-                  First load downloads <strong className="font-medium text-[#E2E8F0]">~{plannedDownloadMb} MB</strong> (cached in your browser afterward). Key terms available in the desktop app.
+                  Key terms available in the desktop app.
                 </p>
 
                 <div className="mt-4 flex flex-wrap items-center gap-2">
@@ -754,32 +809,21 @@ export default function App() {
                       value={progressValue}
                       className={`fn-progress ${phase === 'done' ? 'fn-progress-success' : ''}`}
                     />
-                    {downloadLabel && (
-                      <p className="truncate font-mono text-[11px] text-[#94A3B8]" title={downloadLabel}>
-                        {downloadLabel}
-                      </p>
-                    )}
                   </div>
                 )}
 
-                {(stats.chunksTotal > 0 || stats.skippedSilentChunks > 0) && (
-                  <dl className="mt-3.5 grid grid-cols-3 gap-2 rounded-lg bg-[#0B0F17] p-2.5 text-center text-[11px]">
+                {stats.chunksTotal > 0 && (
+                  <dl className="mt-3.5 grid grid-cols-2 gap-2 rounded-lg bg-[#0B0F17] p-2.5 text-center text-[11px]">
                     <div>
-                      <dt className="text-[#94A3B8]">Chunks (&le;30s)</dt>
+                      <dt className="text-[#94A3B8]">Progress</dt>
                       <dd className="mt-0.5 font-mono font-semibold text-[#F3F4F6] tabular-nums">
-                        {stats.chunksDone}/{stats.chunksTotal}
+                        {stats.chunksDone} / {stats.chunksTotal}
                       </dd>
                     </div>
                     <div>
-                      <dt className="text-[#94A3B8]">Quiet skipped</dt>
+                      <dt className="text-[#94A3B8]">Words</dt>
                       <dd className="mt-0.5 font-mono font-semibold text-[#F3F4F6] tabular-nums">
-                        {stats.skippedSilentChunks}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-[#94A3B8]">Loops blocked</dt>
-                      <dd className="mt-0.5 font-mono font-semibold text-[#F3F4F6] tabular-nums">
-                        {stats.droppedLoopChunks + stats.trimmedLoopChunks}
+                        {stats.wordCount}
                       </dd>
                     </div>
                   </dl>
