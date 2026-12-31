@@ -102,6 +102,7 @@ export default function App() {
   const [isDragging, setIsDragging] = useState(false);
 
   const [language, setLanguage] = useState<'en' | 'auto'>('en');
+  const [showLanguagePicker, setShowLanguagePicker] = useState(false);
   const [transcriptMode, setTranscriptMode] = useState<TranscriptMode>('verbatim');
   const [keyTermsInput, setKeyTermsInput] = useState('');
 
@@ -689,19 +690,21 @@ export default function App() {
     el.play().catch(() => {});
   }, []);
 
+  const styleLabel =
+    transcriptMode === 'clean' ? 'Clean - tidied up' : 'Exact - every word';
+
   const handleExportTxt = useCallback(() => {
     if (!file || segments.length === 0) return;
-    const usedMode = activeRunMode ?? appMode;
     const content = buildTxt(segments, {
       filename: file.name,
       durationSec: stats.audioDurationSec,
-      language: language === 'auto' ? null : language,
-      mode: transcriptMode,
-      appMode: usedMode,
-      keyTerms: usedMode === 'fast' ? lastKeyTermsUsed : undefined,
+      language: language === 'auto' ? 'Auto-detect' : 'English',
+      mode: styleLabel,
+      appMode: activeRunMode ?? appMode,
+      keyTerms: (activeRunMode ?? appMode) === 'fast' ? lastKeyTermsUsed : undefined,
     });
     downloadTextFile(content, getExportFilename(file.name, 'txt'), 'text/plain');
-  }, [file, segments, stats.audioDurationSec, language, transcriptMode, activeRunMode, appMode, lastKeyTermsUsed]);
+  }, [file, segments, stats.audioDurationSec, language, styleLabel, activeRunMode, appMode, lastKeyTermsUsed]);
 
   const handleExportSrt = useCallback(() => {
     if (!file || segments.length === 0) return;
@@ -714,14 +717,14 @@ export default function App() {
     exportDocxFile(segments, {
       filename: file.name,
       durationSec: stats.audioDurationSec,
-      language: language === 'auto' ? null : language,
-      mode: transcriptMode,
+      language: language === 'auto' ? 'Auto-detect' : 'English',
+      mode: styleLabel,
       appMode: usedMode,
       keyTerms: usedMode === 'fast' ? lastKeyTermsUsed : undefined,
     }).catch(() => {
       setErrorMessage('Could not create the Word file. Please try again.');
     });
-  }, [file, segments, stats.audioDurationSec, language, transcriptMode, activeRunMode, appMode, lastKeyTermsUsed]);
+  }, [file, segments, stats.audioDurationSec, language, styleLabel, activeRunMode, appMode, lastKeyTermsUsed]);
 
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
@@ -961,20 +964,7 @@ export default function App() {
                   </label>
                 )}
 
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="flex flex-col gap-1 text-[11.5px] font-medium text-[#94A3B8]">
-                    Language
-                    <select
-                      value={language}
-                      disabled={isBusy}
-                      onChange={(e) => setLanguage(e.target.value as 'en' | 'auto')}
-                      className="rounded-lg border border-[#334155] bg-[#0B0F17] px-2.5 py-1.5 text-[13px] text-[#F3F4F6] disabled:opacity-50"
-                    >
-                      <option value="en">English</option>
-                      <option value="auto">Auto-detect</option>
-                    </select>
-                  </label>
-
+                <div className="space-y-2">
                   <label className="flex flex-col gap-1 text-[11.5px] font-medium text-[#94A3B8]">
                     Style
                     <select
@@ -983,10 +973,34 @@ export default function App() {
                       onChange={(e) => setTranscriptMode(e.target.value as TranscriptMode)}
                       className="rounded-lg border border-[#334155] bg-[#0B0F17] px-2.5 py-1.5 text-[13px] text-[#F3F4F6] disabled:opacity-50"
                     >
-                      <option value="verbatim">Verbatim</option>
-                      <option value="clean">Clean</option>
+                      <option value="verbatim">Exact - every word</option>
+                      <option value="clean">Clean - tidied up</option>
                     </select>
                   </label>
+
+                  {!showLanguagePicker ? (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setShowLanguagePicker(true)}
+                      className="text-[12px] text-[#94A3B8] underline decoration-[#475569] underline-offset-2 transition hover:text-[#E2E8F0] disabled:opacity-50"
+                    >
+                      Change language{language === 'auto' ? ' (Auto-detect)' : ''}
+                    </button>
+                  ) : (
+                    <label className="flex flex-col gap-1 text-[11.5px] font-medium text-[#94A3B8]">
+                      Language
+                      <select
+                        value={language}
+                        disabled={isBusy}
+                        onChange={(e) => setLanguage(e.target.value as 'en' | 'auto')}
+                        className="rounded-lg border border-[#334155] bg-[#0B0F17] px-2.5 py-1.5 text-[13px] text-[#F3F4F6] disabled:opacity-50"
+                      >
+                        <option value="en">English</option>
+                        <option value="auto">Auto-detect</option>
+                      </select>
+                    </label>
+                  )}
                 </div>
 
                 {appMode === 'private' && (
@@ -1005,7 +1019,7 @@ export default function App() {
                       className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-[13px] font-medium text-white transition hover:bg-[#1D4ED8]"
                     >
                       <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                      {segments.length > 0 ? 'Transcribe again' : 'Start transcription'}
+                      {segments.length > 0 ? 'Transcribe again' : 'Transcribe'}
                     </button>
                   ) : (
                     <button
