@@ -13,6 +13,7 @@ export interface TranscriptSegment {
   startSec: number;
   endSec: number;
   text: string;
+  speaker?: string | null;
   words?: WordTimestamp[];
 }
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -10,10 +10,14 @@ import {
   ShieldCheck,
   Square,
   Upload,
+  Zap,
 } from 'lucide-react';
 import { chunkAtSilences } from './audio/chunker.ts';
 import { extractAudio16kMono } from './audio/demux.ts';
+import { stripAudioForFastMode } from './audio/stripAudio.ts';
+import { FastConsentDialog } from './components/FastConsentDialog.tsx';
 import { Header } from './components/Header.tsx';
+import { ModeToggle, type AppMode } from './components/ModeToggle.tsx';
 import { TranscriptPanel } from './components/TranscriptPanel.tsx';
 import type {
   AppPhase,
@@ -25,15 +29,37 @@ import type {
 } from './types.ts';
 import { detectCapabilities, isModelCached } from './utils/capabilities.ts';
 import { buildSrt, buildTxt, downloadTextFile, getExportFilename } from './utils/export.ts';
+import { exportDocxFile } from './utils/exportDocx.ts';
 import {
   formatBytes,
-  formatDuration,
   isSupportedMediaFile,
   isVideoFile,
   SUPPORTED_ACCEPT_ATTR,
 } from './utils/format.ts';
+import { MAX_KEY_TERMS, parseKeyTerms } from './utils/keyTerms.ts';
+import { formatDoneTime, formatElapsedClock, formatEtaRemaining } from './utils/timer.ts';
+import './dialog.css';
 
 type SetupState = 'checking' | 'preparing' | 'ready' | 'failed';
+
+const FAST_CONSENT_KEY = 'framenote_fast_consent_session';
+const FAST_API_URL = (import.meta.env.VITE_FAST_API_URL as string | undefined)?.replace(/\/+$/, '') ?? '';
+
+function readFastConsent(): boolean {
+  try {
+    return sessionStorage.getItem(FAST_CONSENT_KEY) === 'yes';
+  } catch {
+    return false;
+  }
+}
+
+function saveFastConsent(): void {
+  try {
+    sessionStorage.setItem(FAST_CONSENT_KEY, 'yes');
+  } catch {
+    // Session storage disabled; user will be asked again next time.
+  }
+}
 
 const EMPTY_STATS: RunStats = {
   elapsedSec: 0,
@@ -49,11 +75,29 @@ const EMPTY_STATS: RunStats = {
   fallbackUsed: false,
 };
 
+interface FastApiResponse {
+  segments?: TranscriptSegment[];
+  durationSec?: number;
+  keyTerms?: string;
+  stats?: {
+    elapsedSec?: number;
+    wordCount?: number;
+    droppedLoopChunks?: number;
+    trimmedLoopChunks?: number;
+  };
+}
+
 export default function App() {
   const [capabilities, setCapabilities] = useState<EngineCapabilities | null>(null);
   const [setupState, setSetupState] = useState<SetupState>('checking');
   const [setupProgress, setSetupProgress] = useState<number | undefined>(undefined);
   const [setupError, setSetupError] = useState<string | null>(null);
+
+  // Default = Private mode. Fast consent remembered for this browser session only.
+  const [appMode, setAppMode] = useState<AppMode>('private');
+  const [activeRunMode, setActiveRunMode] = useState<AppMode | null>(null);
+  const [fastConsentGranted, setFastConsentGranted] = useState<boolean>(readFastConsent);
+  const [fastConsentOpen, setFastConsentOpen] = useState(false);
 
   const [file, setFile] = useState<File | null>(null);
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
@@ -61,12 +105,18 @@ export default function App() {
 
   const [language, setLanguage] = useState<'en' | 'auto'>('en');
   const [transcriptMode, setTranscriptMode] = useState<TranscriptMode>('verbatim');
+  const [keyTermsInput, setKeyTermsInput] = useState('');
 
   const [phase, setPhase] = useState<AppPhase>('idle');
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
   const [progressValue, setProgressValue] = useState<number | undefined>(0);
+
+  // Live transcription timer & ETA state (purely human-readable)
+  const [liveElapsedSec, setLiveElapsedSec] = useState(0);
+  const [txPhaseStartMs, setTxPhaseStartMs] = useState<number | null>(null);
+  const [lastKeyTermsUsed, setLastKeyTermsUsed] = useState('');
 
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const [stats, setStats] = useState<RunStats>(EMPTY_STATS);
@@ -76,9 +126,29 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const workerRef = useRef<Worker | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const xhrRef = useRef<XMLHttpRequest | null>(null);
   const activeRunIdRef = useRef(0);
   const runStartRef = useRef(0);
   const engineReadyRef = useRef(false);
+
+  const parsedKeyTerms = useMemo(() => parseKeyTerms(keyTermsInput, MAX_KEY_TERMS), [keyTermsInput]);
+
+  const isBusy =
+    phase === 'demuxing' ||
+    phase === 'chunking' ||
+    phase === 'loading-model' ||
+    phase === 'transcribing';
+
+  // Tick elapsed timer every second while busy.
+  useEffect(() => {
+    if (!isBusy) return;
+    const id = window.setInterval(() => {
+      if (runStartRef.current > 0) {
+        setLiveElapsedSec((performance.now() - runStartRef.current) / 1000);
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isBusy]);
 
   const ensureWorker = useCallback(() => {
     if (!workerRef.current) {
@@ -136,8 +206,6 @@ export default function App() {
     [ensureWorker],
   );
 
-  // First visit: run one-time setup with friendly progress bar.
-  // Once cached locally, skip that screen completely!
   const runFirstVisitSetup = useCallback(
     async (caps: EngineCapabilities) => {
       setSetupError(null);
@@ -168,7 +236,6 @@ export default function App() {
       const cached = await isModelCached(caps.recommendedDtype);
       if (!alive) return;
       if (cached) {
-        // Already cached — skip the setup screen entirely!
         setSetupState('ready');
       } else {
         await runFirstVisitSetup(caps);
@@ -194,16 +261,42 @@ export default function App() {
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      xhrRef.current?.abort();
       workerRef.current?.terminate();
       workerRef.current = null;
     };
   }, []);
 
-  const isBusy =
-    phase === 'demuxing' ||
-    phase === 'chunking' ||
-    phase === 'loading-model' ||
-    phase === 'transcribing';
+  const handleSelectMode = useCallback(
+    (next: AppMode) => {
+      if (isBusy || next === appMode) return;
+      setErrorMessage(null);
+      setNoticeMessage(null);
+      if (next === 'private') {
+        setAppMode('private');
+        return;
+      }
+      // Fast mode requires one-line session confirmation on first selection.
+      if (!fastConsentGranted) {
+        setFastConsentOpen(true);
+        return;
+      }
+      setAppMode('fast');
+    },
+    [isBusy, appMode, fastConsentGranted],
+  );
+
+  const handleConfirmFastConsent = useCallback(() => {
+    setFastConsentOpen(false);
+    saveFastConsent();
+    setFastConsentGranted(true);
+    setAppMode('fast');
+  }, []);
+
+  const handleCancelFastConsent = useCallback(() => {
+    setFastConsentOpen(false);
+    setAppMode('private');
+  }, []);
 
   const handleFileChosen = useCallback(
     (chosen: File | undefined) => {
@@ -217,6 +310,8 @@ export default function App() {
         return;
       }
       setFile(chosen);
+      setKeyTermsInput(''); // Never remembered between files.
+      setLastKeyTermsUsed('');
       setSegments([]);
       setStats(EMPTY_STATS);
       setPhase('idle');
@@ -224,6 +319,8 @@ export default function App() {
       setNoticeMessage(null);
       setStatusMessage('Ready to transcribe.');
       setProgressValue(0);
+      setLiveElapsedSec(0);
+      setTxPhaseStartMs(null);
       setCurrentTimeSec(0);
     },
     [isBusy],
@@ -233,6 +330,8 @@ export default function App() {
     activeRunIdRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
+    xhrRef.current?.abort();
+    xhrRef.current = null;
     if (workerRef.current) {
       workerRef.current.postMessage({ type: 'cancel' });
       workerRef.current.terminate();
@@ -241,57 +340,47 @@ export default function App() {
     }
     setPhase('cancelled');
     setProgressValue(0);
-    setStatusMessage('Cancelled. Partial transcript kept below.');
+    setTxPhaseStartMs(null);
+    setStatusMessage('Cancelled.');
   }, []);
 
   const handleReset = useCallback(() => {
     if (isBusy) handleCancel();
     setFile(null);
+    setKeyTermsInput('');
+    setLastKeyTermsUsed('');
     setSegments([]);
     setStats(EMPTY_STATS);
+    setActiveRunMode(null);
     setPhase('idle');
     setErrorMessage(null);
     setNoticeMessage(null);
     setStatusMessage('');
     setProgressValue(0);
+    setLiveElapsedSec(0);
+    setTxPhaseStartMs(null);
     setCurrentTimeSec(0);
   }, [isBusy, handleCancel]);
 
-  const startTranscription = useCallback(async () => {
-    if (!file || isBusy || !capabilities) return;
+  const startPrivateTranscription = useCallback(
+    async (runId: number) => {
+      if (!file || !capabilities) return;
+      const isStale = () => activeRunIdRef.current !== runId;
 
-    const runId = activeRunIdRef.current + 1;
-    activeRunIdRef.current = runId;
-    runStartRef.current = performance.now();
+      const controller = new AbortController();
+      abortRef.current = controller;
 
-    const controller = new AbortController();
-    abortRef.current = controller;
+      setPhase('demuxing');
+      setProgressValue(0);
+      setStatusMessage(
+        isVideoFile(file) ? 'Preparing audio from your video...' : 'Preparing your audio...',
+      );
 
-    setSegments([]);
-    setStats(EMPTY_STATS);
-    setErrorMessage(null);
-    setNoticeMessage(null);
-    setPhase('demuxing');
-    setProgressValue(0);
-    setStatusMessage(
-      isVideoFile(file)
-        ? 'Reading audio from your video...'
-        : 'Preparing your audio...',
-    );
-
-    const isStale = () => activeRunIdRef.current !== runId;
-
-    try {
       const demuxed = await extractAudio16kMono(file, {
         signal: controller.signal,
         onProgress: (p) => {
           if (isStale()) return;
           setProgressValue(Math.round(p.fraction * 100));
-          if (p.totalSec > 0) {
-            setStatusMessage(
-              `Preparing audio: ${formatDuration(p.currentSec)} / ${formatDuration(p.totalSec)}`,
-            );
-          }
         },
       });
       if (isStale()) return;
@@ -299,7 +388,6 @@ export default function App() {
       setPhase('chunking');
       setProgressValue(undefined);
       setStatusMessage('Finding natural pauses...');
-
       await new Promise((r) => setTimeout(r, 0));
       if (isStale()) return;
 
@@ -310,13 +398,15 @@ export default function App() {
       });
 
       if (plan.chunks.length === 0) {
+        const totalSec = (performance.now() - runStartRef.current) / 1000;
         setPhase('done');
         setProgressValue(100);
+        setLiveElapsedSec(totalSec);
         setStats({
           ...EMPTY_STATS,
           audioDurationSec: demuxed.durationSec,
           skippedSilentChunks: plan.stats.skippedSilentCount,
-          elapsedSec: (performance.now() - runStartRef.current) / 1000,
+          elapsedSec: totalSec,
         });
         setStatusMessage('No audible speech found in this file.');
         return;
@@ -329,7 +419,6 @@ export default function App() {
         skippedSilentChunks: plan.stats.skippedSilentCount,
       }));
 
-      // If cached on disk from a previous visit (or after cancel), load quietly from local cache.
       if (!engineReadyRef.current) {
         setPhase('loading-model');
         setProgressValue(undefined);
@@ -341,9 +430,10 @@ export default function App() {
       }
 
       const worker = ensureWorker();
-
       setPhase('transcribing');
       setProgressValue(0);
+      setTxPhaseStartMs(performance.now());
+      setStatusMessage('Transcribing...');
 
       let totalWords = 0;
       let droppedLoops = 0;
@@ -352,10 +442,6 @@ export default function App() {
       for (let i = 0; i < plan.chunks.length; i++) {
         if (isStale()) return;
         const chunk = plan.chunks[i];
-        setStatusMessage(
-          `Transcribing part ${i + 1} of ${plan.chunks.length}`,
-        );
-
         const requestId = i + 1;
         const chunkCopy = new Float32Array(chunk.samples);
 
@@ -381,7 +467,7 @@ export default function App() {
               resolve(msg);
             } else if (msg.type === 'error' && (msg.requestId === requestId || msg.requestId === undefined)) {
               cleanup();
-              reject(new Error('Something went wrong while transcribing this part.'));
+              reject(new Error('Something went wrong while transcribing. Please try again.'));
             }
           };
           const onError = () => {
@@ -437,23 +523,155 @@ export default function App() {
       }
 
       if (isStale()) return;
-
       const totalElapsedSec = (performance.now() - runStartRef.current) / 1000;
       setPhase('done');
       setProgressValue(100);
+      setLiveElapsedSec(totalElapsedSec);
+      setTxPhaseStartMs(null);
       setStats((prev) => ({ ...prev, elapsedSec: totalElapsedSec }));
+      setStatusMessage(`Done in ${formatDoneTime(totalElapsedSec)}`);
+    },
+    [file, capabilities, language, transcriptMode, initEngine, ensureWorker],
+  );
+
+  const startFastTranscription = useCallback(
+    async (runId: number) => {
+      if (!file) return;
+      if (!FAST_API_URL) {
+        throw new Error(
+          'Fast mode is not connected on this link yet. Switch to Private to transcribe on your device.',
+        );
+      }
+      const isStale = () => activeRunIdRef.current !== runId;
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      setPhase('demuxing');
+      setProgressValue(0);
       setStatusMessage(
-        `Done in ${formatDuration(totalElapsedSec)} · ${totalWords} words transcribed.`,
+        isVideoFile(file)
+          ? 'Preparing audio only (video stays on your device)...'
+          : 'Preparing audio...',
       );
-    } catch (err) {
+
+      const stripped = await stripAudioForFastMode(file, {
+        signal: controller.signal,
+        onProgress: (p) => {
+          if (!isStale()) setProgressValue(Math.round(p.fraction * 100));
+        },
+      });
       if (isStale()) return;
+
+      const termsToSend = parsedKeyTerms.normalized;
+      setLastKeyTermsUsed(termsToSend);
+
+      setPhase('transcribing');
+      setProgressValue(0);
+      setStatusMessage('Sending audio to server...');
+
+      const form = new FormData();
+      form.append('audio', stripped.blob, stripped.filename);
+      form.append('language', language);
+      form.append('transcript_mode', transcriptMode);
+      form.append('key_terms', termsToSend);
+      form.append('consent', 'true');
+
+      const data = await new Promise<FastApiResponse>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhrRef.current = xhr;
+        xhr.open('POST', `${FAST_API_URL}/api/transcribe`);
+        xhr.responseType = 'json';
+
+        xhr.upload.onprogress = (ev) => {
+          if (!ev.lengthComputable || isStale()) return;
+          const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+          setProgressValue(pct);
+        };
+
+        xhr.upload.onload = () => {
+          if (isStale()) return;
+          setProgressValue(undefined);
+          setStatusMessage('Transcribing on server...');
+        };
+
+        xhr.onload = () => {
+          xhrRef.current = null;
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve((xhr.response || {}) as FastApiResponse);
+          } else {
+            const detail =
+              (xhr.response as { detail?: string } | null)?.detail ||
+              'Fast transcription failed. Try again or switch to Private mode.';
+            reject(new Error(detail));
+          }
+        };
+
+        xhr.onerror = () => {
+          xhrRef.current = null;
+          reject(new Error('Could not reach the Fast server. Switch to Private to transcribe on your device.'));
+        };
+
+        xhr.onabort = () => {
+          xhrRef.current = null;
+          reject(new DOMException('Cancelled', 'AbortError'));
+        };
+
+        xhr.send(form);
+      });
+
+      if (isStale()) return;
+      const totalElapsedSec = (performance.now() - runStartRef.current) / 1000;
+      const returnedSegments = data.segments || [];
+      const words =
+        data.stats?.wordCount ??
+        returnedSegments.reduce((sum, s) => sum + s.text.split(/\s+/).filter(Boolean).length, 0);
+
+      setSegments(returnedSegments);
+      setStats({
+        ...EMPTY_STATS,
+        audioDurationSec: data.durationSec ?? 0,
+        wordCount: words,
+        elapsedSec: totalElapsedSec,
+      });
+      setPhase('done');
+      setProgressValue(100);
+      setLiveElapsedSec(totalElapsedSec);
+      setStatusMessage(`Done in ${formatDoneTime(totalElapsedSec)}`);
+    },
+    [file, parsedKeyTerms.normalized, language, transcriptMode],
+  );
+
+  const startTranscription = useCallback(async () => {
+    if (!file || isBusy) return;
+    const runId = activeRunIdRef.current + 1;
+    activeRunIdRef.current = runId;
+    runStartRef.current = performance.now();
+    setLiveElapsedSec(0);
+    setTxPhaseStartMs(null);
+    setActiveRunMode(appMode);
+    setSegments([]);
+    setStats(EMPTY_STATS);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    setLastKeyTermsUsed('');
+
+    try {
+      if (appMode === 'fast') {
+        await startFastTranscription(runId);
+      } else {
+        await startPrivateTranscription(runId);
+      }
+    } catch (err) {
+      if (activeRunIdRef.current !== runId) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
       setPhase('error');
       setProgressValue(0);
+      setTxPhaseStartMs(null);
       setErrorMessage(err instanceof Error ? err.message : 'Transcription failed. Please try again.');
       setStatusMessage('Transcription stopped.');
     }
-  }, [file, isBusy, capabilities, language, transcriptMode, initEngine, ensureWorker]);
+  }, [file, isBusy, appMode, startFastTranscription, startPrivateTranscription]);
 
   const handleSeek = useCallback((timeSec: number) => {
     const el = mediaRef.current;
@@ -464,19 +682,37 @@ export default function App() {
 
   const handleExportTxt = useCallback(() => {
     if (!file || segments.length === 0) return;
+    const usedMode = activeRunMode ?? appMode;
     const content = buildTxt(segments, {
       filename: file.name,
       durationSec: stats.audioDurationSec,
       language: language === 'auto' ? null : language,
       mode: transcriptMode,
+      appMode: usedMode,
+      keyTerms: usedMode === 'fast' ? lastKeyTermsUsed : undefined,
     });
     downloadTextFile(content, getExportFilename(file.name, 'txt'), 'text/plain');
-  }, [file, segments, stats.audioDurationSec, language, transcriptMode]);
+  }, [file, segments, stats.audioDurationSec, language, transcriptMode, activeRunMode, appMode, lastKeyTermsUsed]);
 
   const handleExportSrt = useCallback(() => {
     if (!file || segments.length === 0) return;
     downloadTextFile(buildSrt(segments), getExportFilename(file.name, 'srt'), 'application/x-subrip');
   }, [file, segments]);
+
+  const handleExportDocx = useCallback(() => {
+    if (!file || segments.length === 0) return;
+    const usedMode = activeRunMode ?? appMode;
+    exportDocxFile(segments, {
+      filename: file.name,
+      durationSec: stats.audioDurationSec,
+      language: language === 'auto' ? null : language,
+      mode: transcriptMode,
+      appMode: usedMode,
+      keyTerms: usedMode === 'fast' ? lastKeyTermsUsed : undefined,
+    }).catch(() => {
+      setErrorMessage('Could not create the Word file. Please try again.');
+    });
+  }, [file, segments, stats.audioDurationSec, language, transcriptMode, activeRunMode, appMode, lastKeyTermsUsed]);
 
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
@@ -488,13 +724,25 @@ export default function App() {
   );
 
   const fileIsVideo = file ? isVideoFile(file) : false;
-  const isSlowBrowser = capabilities !== null && !capabilities.webgpuAvailable;
+  const isSlowBrowser = capabilities !== null && !capabilities.webgpuAvailable && appMode === 'private';
 
-  // First-visit one-time setup screen (skipped entirely once saved locally).
+  const etaText = useMemo(() => {
+    if (phase !== 'transcribing' || activeRunMode !== 'private' || txPhaseStartMs === null) {
+      return null;
+    }
+    const txElapsed = (performance.now() - txPhaseStartMs) / 1000;
+    return formatEtaRemaining(txElapsed, stats.chunksDone, stats.chunksTotal);
+    // Re-evaluate smoothly as liveElapsedSec ticks and chunksDone advances.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, activeRunMode, txPhaseStartMs, stats.chunksDone, stats.chunksTotal, liveElapsedSec]);
+
+  const shownMode = isBusy && activeRunMode ? activeRunMode : appMode;
+
+  // One-time setup screen on first visit only (skipped completely once cached).
   if (setupState === 'checking') {
     return (
       <div className="flex min-h-screen flex-col bg-[#0B0F17] text-[#F3F4F6]">
-        <Header />
+        <Header mode={appMode} />
         <main className="mx-auto flex w-full max-w-md flex-1 items-center justify-center px-4" />
       </div>
     );
@@ -503,7 +751,7 @@ export default function App() {
   if (setupState === 'preparing' || setupState === 'failed') {
     return (
       <div className="flex min-h-screen flex-col bg-[#0B0F17] text-[#F3F4F6]">
-        <Header />
+        <Header mode={appMode} />
         <main className="mx-auto flex w-full max-w-md flex-1 flex-col items-center justify-center px-4 py-12 text-center">
           <div className="w-full rounded-2xl border border-[#1F2937] bg-[#111827] p-7">
             <div className="mx-auto mb-4 flex h-11 w-11 items-center justify-center rounded-xl bg-[#1E3A8A]/40 text-[#60A5FA]">
@@ -551,7 +799,7 @@ export default function App() {
 
   return (
     <div className="flex min-h-screen flex-col bg-[#0B0F17] text-[#F3F4F6]">
-      <Header />
+      <Header mode={shownMode} />
 
       <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 px-4 py-6 sm:px-6">
         {isSlowBrowser && (
@@ -564,6 +812,18 @@ export default function App() {
               <strong className="font-semibold text-[#FEF3C7]">This browser may be slower.</strong>{' '}
               For faster transcription, try Chrome or Edge.
             </div>
+          </div>
+        )}
+
+        {appMode === 'fast' && !FAST_API_URL && (
+          <div
+            role="note"
+            className="flex items-start gap-2.5 rounded-xl border border-[#1E40AF]/70 bg-[#1E3A8A]/25 px-4 py-3 text-[13px] text-[#BFDBFE]"
+          >
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#60A5FA]" aria-hidden="true" />
+            <span>
+              Fast mode isn&apos;t connected on this link yet. Switch to <strong>Private</strong> to transcribe right on your device.
+            </span>
           </div>
         )}
 
@@ -608,7 +868,9 @@ export default function App() {
         />
 
         {!file ? (
-          <div className="mx-auto flex w-full max-w-2xl flex-col gap-5 py-8">
+          <div className="mx-auto flex w-full max-w-2xl flex-col gap-5 py-6">
+            <ModeToggle mode={appMode} disabled={isBusy} onSelect={handleSelectMode} />
+
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -636,10 +898,10 @@ export default function App() {
                 <Upload className="h-6 w-6" aria-hidden="true" />
               </div>
               <p className="text-[16px] font-semibold text-[#F3F4F6]">
-                Drop a video or audio file to transcribe locally
+                Drop a video or audio file to transcribe
               </p>
               <p className="mt-1.5 text-[13px] text-[#94A3B8]">
-                MP4, MOV, MP3, M4A, or WAV · Stays on this device, never uploaded
+                MP4, MOV, MP3, M4A, or WAV · Your video always stays on your device
               </p>
               <span className="mt-5 inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-[13px] font-medium text-white transition hover:bg-[#1D4ED8]">
                 Choose file
@@ -650,8 +912,8 @@ export default function App() {
               <div className="flex items-start gap-2">
                 <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
                 <div>
-                  <p className="font-semibold text-[#F3F4F6]">Zero uploads</p>
-                  <p className="mt-0.5 text-[#94A3B8]">No server, tracking, or account. Files play straight from your device.</p>
+                  <p className="font-semibold text-[#F3F4F6]">Private by default</p>
+                  <p className="mt-0.5 text-[#94A3B8]">Nothing uploaded, no tracking, no account.</p>
                 </div>
               </div>
               <div className="flex items-start gap-2">
@@ -665,14 +927,16 @@ export default function App() {
                 <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#60A5FA]" aria-hidden="true" />
                 <div>
                   <p className="font-semibold text-[#F3F4F6]">Works offline</p>
-                  <p className="mt-0.5 text-[#94A3B8]">Saved right in your browser after the one-time setup.</p>
+                  <p className="mt-0.5 text-[#94A3B8]">Private mode is saved right in your browser after setup.</p>
                 </div>
               </div>
             </div>
 
-            <p className="text-center text-[12px] text-[#94A3B8]">
-              Key terms available in the desktop app.
-            </p>
+            {appMode === 'private' && (
+              <p className="text-center text-[12px] text-[#94A3B8]">
+                Key terms available in Fast mode or the desktop app.
+              </p>
+            )}
           </div>
         ) : (
           <div className="grid flex-1 gap-5 lg:grid-cols-12">
@@ -719,7 +983,28 @@ export default function App() {
                 )}
               </div>
 
+              <ModeToggle mode={appMode} disabled={isBusy} onSelect={handleSelectMode} />
+
               <div className="rounded-xl border border-[#1F2937] bg-[#111827] p-4">
+                {appMode === 'fast' && (
+                  <label className="mb-3 flex flex-col gap-1 text-[12px] font-medium text-[#CBD5E1]">
+                    <span>Key terms (optional, up to {MAX_KEY_TERMS}, separated by commas)</span>
+                    <input
+                      type="text"
+                      value={keyTermsInput}
+                      disabled={isBusy}
+                      onChange={(e) => setKeyTermsInput(e.target.value)}
+                      placeholder="Names, product terms, special words..."
+                      className="rounded-lg border border-[#334155] bg-[#0B0F17] px-3 py-1.5 text-[13px] font-normal text-[#F3F4F6] placeholder:text-[#64748B] focus:border-[#3B82F6] focus:outline-none focus:ring-2 focus:ring-[#3B82F6]/25 disabled:opacity-50"
+                    />
+                    {parsedKeyTerms.truncatedCount > 0 && (
+                      <span className="text-[11px] font-normal text-[#FCD34D]">
+                        Only the first {MAX_KEY_TERMS} terms will be used.
+                      </span>
+                    )}
+                  </label>
+                )}
+
                 <div className="grid grid-cols-2 gap-3">
                   <label className="flex flex-col gap-1 text-[11.5px] font-medium text-[#94A3B8]">
                     Language
@@ -748,9 +1033,11 @@ export default function App() {
                   </label>
                 </div>
 
-                <p className="mt-2.5 text-[11.5px] text-[#94A3B8]">
-                  Key terms available in the desktop app.
-                </p>
+                {appMode === 'private' && (
+                  <p className="mt-2.5 text-[11.5px] text-[#94A3B8]">
+                    Key terms available in Fast mode or the desktop app.
+                  </p>
+                )}
 
                 <div className="mt-4 flex flex-wrap items-center gap-2">
                   {!isBusy ? (
@@ -791,42 +1078,50 @@ export default function App() {
                   </button>
                 </div>
 
+                {/* Progress + Human Timer (always shows active mode while transcribing) */}
                 {(isBusy || phase === 'done' || phase === 'cancelled' || statusMessage) && (
-                  <div className="mt-4 space-y-1.5 border-t border-[#1F2937] pt-3.5">
-                    <div className="flex items-center justify-between gap-2 text-[12px]">
-                      <span className="truncate text-[#E2E8F0]" role="status" aria-live="polite">
-                        {statusMessage}
-                      </span>
+                  <div className="mt-4 space-y-2 border-t border-[#1F2937] pt-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                      <div className="flex items-center gap-1.5">
+                        {shownMode === 'private' ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-[#064E3B]/45 px-2 py-0.5 text-[11px] font-medium text-[#6EE7B7]">
+                            <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                            Private
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-[#1E3A8A]/45 px-2 py-0.5 text-[11px] font-medium text-[#93C5FD]">
+                            <Zap className="h-3 w-3" aria-hidden="true" />
+                            Fast
+                          </span>
+                        )}
+                        <span className="text-[#E2E8F0]" role="status" aria-live="polite">
+                          {statusMessage}
+                        </span>
+                      </div>
+
                       {typeof progressValue === 'number' && (
                         <span className="shrink-0 font-mono text-[11.5px] font-medium text-[#CBD5E1] tabular-nums">
                           {progressValue}%
                         </span>
                       )}
                     </div>
+
                     <progress
                       aria-label="Transcription progress"
                       max={100}
                       value={progressValue}
                       className={`fn-progress ${phase === 'done' ? 'fn-progress-success' : ''}`}
                     />
-                  </div>
-                )}
 
-                {stats.chunksTotal > 0 && (
-                  <dl className="mt-3.5 grid grid-cols-2 gap-2 rounded-lg bg-[#0B0F17] p-2.5 text-center text-[11px]">
-                    <div>
-                      <dt className="text-[#94A3B8]">Progress</dt>
-                      <dd className="mt-0.5 font-mono font-semibold text-[#F3F4F6] tabular-nums">
-                        {stats.chunksDone} / {stats.chunksTotal}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-[#94A3B8]">Words</dt>
-                      <dd className="mt-0.5 font-mono font-semibold text-[#F3F4F6] tabular-nums">
-                        {stats.wordCount}
-                      </dd>
-                    </div>
-                  </dl>
+                    {isBusy && (
+                      <div className="flex items-center justify-between text-[11.5px] text-[#94A3B8]">
+                        <span className="font-mono tabular-nums">
+                          Elapsed {formatElapsedClock(liveElapsedSec)}
+                        </span>
+                        {etaText && <span>{etaText}</span>}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -839,11 +1134,18 @@ export default function App() {
                 onSeek={handleSeek}
                 onExportTxt={handleExportTxt}
                 onExportSrt={handleExportSrt}
+                onExportDocx={handleExportDocx}
               />
             </div>
           </div>
         )}
       </main>
+
+      <FastConsentDialog
+        open={fastConsentOpen}
+        onConfirm={handleConfirmFastConsent}
+        onCancel={handleCancelFastConsent}
+      />
     </div>
   );
 }

@@ -2,17 +2,18 @@
   "name": "framenote-web-private",
   "private": true,
   "version": "0.1.0",
-  "description": "FrameNote Web — Private: 100% in-browser, zero-upload video/audio transcription powered by Cohere Transcribe 2 Nano (4-bit ONNX) and Mediabunny streaming demuxing.",
+  "description": "FrameNote Web: transcribe video and audio in Private (on your device) or Fast (zero-retention server) mode.",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test src/audio/chunker.test.ts src/audio/repeatGuard.test.ts src/utils/export.test.ts"
+    "test": "node --experimental-strip-types --test src/audio/chunker.test.ts src/audio/repeatGuard.test.ts src/utils/export.test.ts src/utils/timer.test.ts"
   },
   "dependencies": {
     "@huggingface/transformers": "4.4.0",
+    "docx": "^9.23.0",
     "lucide-react": "^0.511.0",
     "mediabunny": "1.66.8",
     "react": "^19.1.0",

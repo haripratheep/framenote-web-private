@@ -17,6 +17,7 @@ interface TranscriptPanelProps {
   onSeek: (timeSec: number) => void;
   onExportTxt: () => void;
   onExportSrt: () => void;
+  onExportDocx: () => void;
 }
 
 interface FallbackMatchPos {
@@ -72,6 +73,7 @@ export function TranscriptPanel({
   onSeek,
   onExportTxt,
   onExportSrt,
+  onExportDocx,
 }: TranscriptPanelProps) {
   const [query, setQuery] = useState('');
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
@@ -245,6 +247,15 @@ export function TranscriptPanel({
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             .srt
           </button>
+          <button
+            type="button"
+            onClick={onExportDocx}
+            disabled={!hasTranscript}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#334155] bg-[#161F30] px-2.5 py-1.5 text-[12px] font-medium text-[#F3F4F6] transition hover:bg-[#1E293B] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+            .docx
+          </button>
         </div>
       </div>
 
@@ -260,7 +271,7 @@ export function TranscriptPanel({
             </p>
             <p className="mt-1 max-w-sm text-[12.5px] text-[#94A3B8]">
               {isTranscribing
-                ? 'Lines appear live as each silence-split chunk finishes. Click any line to jump the player.'
+                ? 'Lines appear live as transcription progresses. Click any line to jump the player.'
                 : 'Select a local audio or video file and click Start transcription. Audio never leaves this tab.'}
             </p>
           </div>
@@ -288,6 +299,11 @@ export function TranscriptPanel({
                   {formatTimestamp(seg.startSec)}
                 </span>
                 <span className="flex-1 text-[14px] leading-relaxed text-[#F1F5F9]">
+                  {seg.speaker && seg.speaker.trim() && (
+                    <strong className="mr-1.5 font-semibold text-[#93C5FD]">
+                      {seg.speaker.trim()}:
+                    </strong>
+                  )}
                   {useCssHighlights
                     ? seg.text
                     : renderTextWithMarks(seg.text, query, seg.id, activeFallbackMatch)}

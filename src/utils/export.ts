@@ -6,21 +6,29 @@ export interface ExportMetadata {
   durationSec?: number;
   language?: string | null;
   mode?: string;
+  appMode?: 'private' | 'fast';
+  keyTerms?: string;
   device?: ComputeBackend | null;
   dtype?: ModelDtype | null;
 }
 
 export function buildTxt(segments: TranscriptSegment[], meta: ExportMetadata): string {
+  const heading = meta.appMode === 'fast' ? 'FrameNote Web — Fast' : 'FrameNote Web — Private';
   const lines: string[] = [
-    'FrameNote Web — Private',
+    heading,
     `File: ${meta.filename}`,
     `Language: ${meta.language || 'auto-detect'}`,
   ];
   if (meta.mode) lines.push(`Style: ${meta.mode}`);
+  if (meta.appMode === 'fast') {
+    lines.push(`Key terms: ${meta.keyTerms || '(none)'}`);
+    lines.push('Privacy: Audio deleted from server after transcription. Video stayed on your device.');
+  } else {
+    lines.push('Privacy: Processed 100% on your device. Nothing uploaded.');
+  }
   if (meta.durationSec && meta.durationSec > 0) {
     lines.push(`Duration: ${formatTimestamp(meta.durationSec)}`);
   }
-  lines.push('Privacy: Processed 100% on your device. Nothing uploaded.');
   lines.push('');
 
   for (const seg of segments) {
