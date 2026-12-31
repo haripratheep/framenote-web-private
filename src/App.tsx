@@ -40,8 +40,6 @@ import { MAX_KEY_TERMS, parseKeyTerms } from './utils/keyTerms.ts';
 import { formatDoneTime, formatElapsedClock, formatEtaRemaining } from './utils/timer.ts';
 import './dialog.css';
 
-type SetupState = 'checking' | 'preparing' | 'ready' | 'failed';
-
 const FAST_CONSENT_KEY = 'framenote_fast_consent_session';
 const FAST_API_URL = (import.meta.env.VITE_FAST_API_URL as string | undefined)?.replace(/\/+$/, '') ?? '';
 const FAST_MODE_ENABLED = Boolean(FAST_API_URL);
@@ -90,9 +88,8 @@ interface FastApiResponse {
 
 export default function App() {
   const [capabilities, setCapabilities] = useState<EngineCapabilities | null>(null);
-  const [setupState, setSetupState] = useState<SetupState>('checking');
-  const [setupProgress, setSetupProgress] = useState<number | undefined>(undefined);
-  const [setupError, setSetupError] = useState<string | null>(null);
+  // True only when FrameNote was not already cached on this visit; cleared after first transcription completes.
+  const [showFirstRunHint, setShowFirstRunHint] = useState(false);
 
   // Default = Private mode. Fast consent remembered for this browser session only.
   const [appMode, setAppMode] = useState<AppMode>('private');
@@ -131,6 +128,10 @@ export default function App() {
   const activeRunIdRef = useRef(0);
   const runStartRef = useRef(0);
   const engineReadyRef = useRef(false);
+  const engineInitPromiseRef = useRef<Promise<void> | null>(null);
+  const bgDownloadPctRef = useRef<number>(0);
+  const isWaitingForEngineRef = useRef(false);
+  const waitingRunIdRef = useRef<number | null>(null);
 
   const parsedKeyTerms = useMemo(() => parseKeyTerms(keyTermsInput, MAX_KEY_TERMS), [keyTermsInput]);
 
@@ -162,18 +163,31 @@ export default function App() {
   }, []);
 
   const initEngine = useCallback(
-    (caps: EngineCapabilities, onProgress?: (pct: number | undefined) => void) => {
+    (caps: EngineCapabilities) => {
+      if (engineReadyRef.current) return Promise.resolve();
+      if (engineInitPromiseRef.current) return engineInitPromiseRef.current;
+
       const worker = ensureWorker();
-      return new Promise<void>((resolve, reject) => {
+      const promise = new Promise<void>((resolve, reject) => {
         const onMessage = (ev: MessageEvent<WorkerOutboundMessage>) => {
           const msg = ev.data;
           if (msg.type === 'model-progress') {
-            const pct = Math.min(100, Math.round(msg.overallPercent));
-            onProgress?.(pct > 0 ? pct : undefined);
+            const pct = Math.min(100, Math.max(0, Math.round(msg.overallPercent)));
+            bgDownloadPctRef.current = Math.max(bgDownloadPctRef.current, pct);
+            // If the user already started transcribing, fold download progress into the first 25% of the single bar.
+            if (
+              isWaitingForEngineRef.current &&
+              waitingRunIdRef.current === activeRunIdRef.current
+            ) {
+              setProgressValue(Math.max(2, Math.round(bgDownloadPctRef.current * 0.25)));
+            }
           } else if (msg.type === 'device-fallback') {
-            setNoticeMessage('Switched to a slower compatibility mode so transcription can finish.');
+            if (isWaitingForEngineRef.current) {
+              setNoticeMessage('Switched to a slower compatibility mode so transcription can finish.');
+            }
           } else if (msg.type === 'model-ready') {
             engineReadyRef.current = true;
+            bgDownloadPctRef.current = 100;
             setStats((prev) => ({
               ...prev,
               deviceUsed: msg.device,
@@ -184,12 +198,12 @@ export default function App() {
             resolve();
           } else if (msg.type === 'error' && msg.requestId === undefined) {
             cleanup();
-            reject(new Error('Could not finish setting up FrameNote. Check your connection and try again.'));
+            reject(new Error('Could not finish preparing transcription. Check your connection and try again.'));
           }
         };
         const onError = () => {
           cleanup();
-          reject(new Error('Could not start FrameNote in this browser. Try refreshing the page.'));
+          reject(new Error('Could not start transcription in this browser. Try refreshing the page.'));
         };
         const cleanup = () => {
           worker.removeEventListener('message', onMessage);
@@ -203,31 +217,17 @@ export default function App() {
           dtype: caps.recommendedDtype,
         });
       });
+
+      engineInitPromiseRef.current = promise.catch((err) => {
+        engineInitPromiseRef.current = null;
+        throw err;
+      });
+      return engineInitPromiseRef.current;
     },
     [ensureWorker],
   );
 
-  const runFirstVisitSetup = useCallback(
-    async (caps: EngineCapabilities) => {
-      setSetupError(null);
-      setSetupState('preparing');
-      setSetupProgress(undefined);
-      try {
-        await initEngine(caps, (pct) => setSetupProgress(pct));
-        setSetupProgress(100);
-        setSetupState('ready');
-      } catch (err) {
-        setSetupError(
-          err instanceof Error
-            ? err.message
-            : 'Could not finish setup. Check your internet connection and try again.',
-        );
-        setSetupState('failed');
-      }
-    },
-    [initEngine],
-  );
-
+  // Silent background download on page load — never blocks the drop field.
   useEffect(() => {
     let alive = true;
     (async () => {
@@ -236,16 +236,16 @@ export default function App() {
       setCapabilities(caps);
       const cached = await isModelCached(caps.recommendedDtype);
       if (!alive) return;
-      if (cached) {
-        setSetupState('ready');
-      } else {
-        await runFirstVisitSetup(caps);
+      if (!cached) {
+        setShowFirstRunHint(true);
       }
+      // Always start warming silently in the background; swallow errors until user clicks Start.
+      initEngine(caps).catch(() => {});
     })();
     return () => {
       alive = false;
     };
-  }, [runFirstVisitSetup]);
+  }, [initEngine]);
 
   useEffect(() => {
     if (!file) {
@@ -338,7 +338,10 @@ export default function App() {
       workerRef.current.terminate();
       workerRef.current = null;
       engineReadyRef.current = false;
+      engineInitPromiseRef.current = null;
     }
+    isWaitingForEngineRef.current = false;
+    waitingRunIdRef.current = null;
     setPhase('cancelled');
     setProgressValue(0);
     setTxPhaseStartMs(null);
@@ -365,31 +368,30 @@ export default function App() {
 
   const startPrivateTranscription = useCallback(
     async (runId: number) => {
-      if (!file || !capabilities) return;
+      if (!file) return;
+      const caps = capabilities ?? (await detectCapabilities());
+      if (!capabilities) setCapabilities(caps);
       const isStale = () => activeRunIdRef.current !== runId;
 
       const controller = new AbortController();
       abortRef.current = controller;
 
-      setPhase('demuxing');
-      setProgressValue(0);
-      setStatusMessage(
-        isVideoFile(file) ? 'Preparing audio from your video...' : 'Preparing your audio...',
-      );
+      // Single unified label from the moment transcription starts.
+      setPhase('transcribing');
+      const needsWait = !engineReadyRef.current;
+      const baseStartPct = needsWait ? Math.max(2, Math.round(bgDownloadPctRef.current * 0.25)) : 0;
+      setProgressValue(baseStartPct);
+      setStatusMessage('Transcribing...');
 
       const demuxed = await extractAudio16kMono(file, {
         signal: controller.signal,
         onProgress: (p) => {
           if (isStale()) return;
-          setProgressValue(Math.round(p.fraction * 100));
+          if (!needsWait) {
+            setProgressValue(Math.round(p.fraction * 8));
+          }
         },
       });
-      if (isStale()) return;
-
-      setPhase('chunking');
-      setProgressValue(undefined);
-      setStatusMessage('Finding natural pauses...');
-      await new Promise((r) => setTimeout(r, 0));
       if (isStale()) return;
 
       const plan = chunkAtSilences(demuxed.samples, {
@@ -403,6 +405,7 @@ export default function App() {
         setPhase('done');
         setProgressValue(100);
         setLiveElapsedSec(totalSec);
+        setShowFirstRunHint(false);
         setStats({
           ...EMPTY_STATS,
           audioDurationSec: demuxed.durationSec,
@@ -420,21 +423,24 @@ export default function App() {
         skippedSilentChunks: plan.stats.skippedSilentCount,
       }));
 
+      // If background download is still finishing, fold that wait right into the same bar.
       if (!engineReadyRef.current) {
-        setPhase('loading-model');
-        setProgressValue(undefined);
-        setStatusMessage('Getting ready...');
-        await initEngine(capabilities, (pct) => {
-          if (!isStale() && typeof pct === 'number') setProgressValue(pct);
-        });
+        isWaitingForEngineRef.current = true;
+        waitingRunIdRef.current = runId;
+        try {
+          await initEngine(caps);
+        } finally {
+          isWaitingForEngineRef.current = false;
+          waitingRunIdRef.current = null;
+        }
         if (isStale()) return;
       }
 
       const worker = ensureWorker();
-      setPhase('transcribing');
-      setProgressValue(0);
+      const txBasePct = needsWait ? 25 : 8;
+      const txSpanPct = 100 - txBasePct;
       setTxPhaseStartMs(performance.now());
-      setStatusMessage('Transcribing...');
+      setProgressValue((prev) => Math.max(prev ?? 0, txBasePct));
 
       let totalWords = 0;
       let droppedLoops = 0;
@@ -512,7 +518,8 @@ export default function App() {
         }
 
         const doneCount = i + 1;
-        setProgressValue(Math.round((doneCount / plan.chunks.length) * 100));
+        const pct = Math.min(99, Math.round(txBasePct + (doneCount / plan.chunks.length) * txSpanPct));
+        setProgressValue(pct);
         setStats((prev) => ({
           ...prev,
           chunksDone: doneCount,
@@ -529,6 +536,7 @@ export default function App() {
       setProgressValue(100);
       setLiveElapsedSec(totalElapsedSec);
       setTxPhaseStartMs(null);
+      setShowFirstRunHint(false);
       setStats((prev) => ({ ...prev, elapsedSec: totalElapsedSec }));
       setStatusMessage(`Done in ${formatDoneTime(totalElapsedSec)}`);
     },
@@ -738,65 +746,6 @@ export default function App() {
   }, [phase, activeRunMode, txPhaseStartMs, stats.chunksDone, stats.chunksTotal, liveElapsedSec]);
 
   const shownMode = isBusy && activeRunMode ? activeRunMode : appMode;
-
-  // One-time setup screen on first visit only (skipped completely once cached).
-  if (setupState === 'checking') {
-    return (
-      <div className="flex min-h-screen flex-col bg-[#0B0F17] text-[#F3F4F6]">
-        <Header mode={appMode} />
-        <main className="mx-auto flex w-full max-w-md flex-1 items-center justify-center px-4" />
-      </div>
-    );
-  }
-
-  if (setupState === 'preparing' || setupState === 'failed') {
-    return (
-      <div className="flex min-h-screen flex-col bg-[#0B0F17] text-[#F3F4F6]">
-        <Header mode={appMode} />
-        <main className="mx-auto flex w-full max-w-md flex-1 flex-col items-center justify-center px-4 py-12 text-center">
-          <div className="w-full rounded-2xl border border-[#1F2937] bg-[#111827] p-7">
-            <div className="mx-auto mb-4 flex h-11 w-11 items-center justify-center rounded-xl bg-[#1E3A8A]/40 text-[#60A5FA]">
-              <ShieldCheck className="h-5.5 w-5.5" aria-hidden="true" />
-            </div>
-
-            <h2 className="text-[17px] font-semibold text-[#F3F4F6]">
-              Getting FrameNote ready
-            </h2>
-            <p className="mt-1.5 text-[13.5px] text-[#94A3B8]">
-              One-time, then it works offline.
-            </p>
-
-            {setupState === 'preparing' ? (
-              <div className="mt-6 space-y-2">
-                <progress
-                  aria-label="Getting FrameNote ready"
-                  max={100}
-                  value={setupProgress}
-                  className="fn-progress"
-                />
-                <p className="font-mono text-[12px] text-[#CBD5E1] tabular-nums" role="status" aria-live="polite">
-                  {typeof setupProgress === 'number' ? `${setupProgress}%` : 'Starting...'}
-                </p>
-              </div>
-            ) : (
-              <div className="mt-5 space-y-4">
-                <p className="rounded-lg border border-[#991B1B]/80 bg-[#7F1D1D]/25 px-3 py-2 text-[12.5px] text-[#FECACA]" role="alert">
-                  {setupError}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => capabilities && runFirstVisitSetup(capabilities)}
-                  className="inline-flex w-full items-center justify-center rounded-lg bg-[#2563EB] px-4 py-2 text-[13px] font-medium text-white transition hover:bg-[#1D4ED8]"
-                >
-                  Try again
-                </button>
-              </div>
-            )}
-          </div>
-        </main>
-      </div>
-    );
-  }
 
   return (
     <div className="flex min-h-screen flex-col bg-[#0B0F17] text-[#F3F4F6]">
@@ -1123,11 +1072,18 @@ export default function App() {
                     />
 
                     {isBusy && (
-                      <div className="flex items-center justify-between text-[11.5px] text-[#94A3B8]">
-                        <span className="font-mono tabular-nums">
-                          Elapsed {formatElapsedClock(liveElapsedSec)}
-                        </span>
-                        {etaText && <span>{etaText}</span>}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11.5px] text-[#94A3B8]">
+                          <span className="font-mono tabular-nums">
+                            Elapsed {formatElapsedClock(liveElapsedSec)}
+                          </span>
+                          {etaText && <span>{etaText}</span>}
+                        </div>
+                        {showFirstRunHint && activeRunMode === 'private' && (
+                          <p className="text-[11.5px] text-[#94A3B8]">
+                            First transcription takes a little longer - after this it&apos;s quicker.
+                          </p>
+                        )}
                       </div>
                     )}
                   </div>
