@@ -31,7 +31,6 @@ import { detectCapabilities, isModelCached } from './utils/capabilities.ts';
 import { buildSrt, buildTxt, downloadTextFile, getExportFilename } from './utils/export.ts';
 import { exportDocxFile } from './utils/exportDocx.ts';
 import {
-  formatBytes,
   isSupportedMediaFile,
   isVideoFile,
   SUPPORTED_ACCEPT_ATTR,
@@ -691,7 +690,7 @@ export default function App() {
   }, []);
 
   const styleLabel =
-    transcriptMode === 'clean' ? 'Clean - tidied up' : 'Exact - every word';
+    transcriptMode === 'clean' ? 'Clean (removes um, uh)' : 'Every word (keeps um, uh)';
 
   const handleExportTxt = useCallback(() => {
     if (!file || segments.length === 0) return;
@@ -899,19 +898,14 @@ export default function App() {
           <div className="grid flex-1 gap-5 lg:grid-cols-12">
             <div className="flex flex-col gap-4 lg:col-span-5">
               <div className="overflow-hidden rounded-xl border border-[#1F2937] bg-[#111827]">
-                <div className="flex items-center justify-between gap-2 border-b border-[#1F2937] px-4 py-2.5">
-                  <div className="flex min-w-0 items-center gap-2">
-                    {fileIsVideo ? (
-                      <FileVideo className="h-4 w-4 shrink-0 text-[#60A5FA]" aria-hidden="true" />
-                    ) : (
-                      <FileAudio className="h-4 w-4 shrink-0 text-[#60A5FA]" aria-hidden="true" />
-                    )}
-                    <span className="truncate text-[13px] font-medium text-[#F3F4F6]" title={file.name}>
-                      {file.name}
-                    </span>
-                  </div>
-                  <span className="shrink-0 font-mono text-[11.5px] text-[#94A3B8]">
-                    {formatBytes(file.size)}
+                <div className="flex items-center gap-2 border-b border-[#1F2937] px-4 py-2.5">
+                  {fileIsVideo ? (
+                    <FileVideo className="h-4 w-4 shrink-0 text-[#60A5FA]" aria-hidden="true" />
+                  ) : (
+                    <FileAudio className="h-4 w-4 shrink-0 text-[#60A5FA]" aria-hidden="true" />
+                  )}
+                  <span className="truncate text-[13px] font-medium text-[#F3F4F6]" title={file.name}>
+                    {file.name}
                   </span>
                 </div>
 
@@ -973,8 +967,8 @@ export default function App() {
                       onChange={(e) => setTranscriptMode(e.target.value as TranscriptMode)}
                       className="rounded-lg border border-[#334155] bg-[#0B0F17] px-2.5 py-1.5 text-[13px] text-[#F3F4F6] disabled:opacity-50"
                     >
-                      <option value="verbatim">Exact - every word</option>
-                      <option value="clean">Clean - tidied up</option>
+                      <option value="verbatim">Every word (keeps um, uh)</option>
+                      <option value="clean">Clean (removes um, uh)</option>
                     </select>
                   </label>
 
